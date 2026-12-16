@@ -4,7 +4,7 @@
 
 Operations needs a daily upgrade list that fits maintenance windows and available slots. Teams need a reliable view of their own deployments and open exposures. Only the HTTP API in `challenges/exposure/spec/stage-1.md` is in scope. Use original work, without code, API documentation or schemas from existing products.
 
-**Status** · Round 1 BLOCKED on criterion 2. Reviewer reproduced a 25.870335 s import on `3b01e4e0cb26bcb17e2db1816942069308cce848` despite the successful `s1-01` harness run. Developer owns the correction and serial checks, then Reviewer independently rechecks the new revision. No later stage is authorized.
+**Status** · Round 2 BLOCKED on criterion 18. On `7816ad659c1c1e44f22b2bf7344f5ff6665fe630` Reviewer confirmed the import time fix, then found an invalid snapshot could change stored plan replies. Developer owns the correction and serial checks, then Reviewer independently rechecks the new revision. No later stage is authorized.
 
 ## Work in order
 
@@ -55,6 +55,16 @@ The suite must exit 0. The independent harness run must exit 0 and report **clai
 Use the Reviewer's case from #3 under 2 vCPU and 3 GiB. Set up one team and 300 criticality-3 deployments with every window open. Release only `p` version `1.0.0`. Publish 600 advisories `a0` through `a599` for `p`, each with severity 90, likelihood 100 and one unbounded range. Scan all deployments with that version on day 0. For each day d from 0 through 179, flag advisory a[d] as exploited and request one slot, using unique keys. Export and reimport the unchanged document.
 
 Require HTTP 204 in at most 10 s, identical summaries and exact historical plan replies on retry. Include a separate nonempty historical plan retry so a missing upgrade cannot pass as an empty list. Bound restoration work even when rankings change daily. Keep invalid import atomic. Developer adds the regression and records its command and timings in `HANDOFF.md`. Reviewer repeats the regression, suite and harness on the corrected revision. Preserve `s1-01` and use a fresh output directory such as `s1-02` on rerun.
+
+Reviewer measured 25.870335 s on `3b01e4e0cb26bcb17e2db1816942069308cce848` and 0.220 s offline on `7816ad659c1c1e44f22b2bf7344f5ff6665fe630` after Developer stored ordered choices. Both `s1-01` and `s1-02` reached claimed stage 1. Preserve this workload when changing validation.
+
+### Round 2 invalid import regression · criteria 18, 17 and 2
+
+Reproduce #3 with criticality-3 deployments `d10` and `d2`, all windows open. Both run `p` and `q` at 1.9.0 on day 0. Release 1.9.0, 1.10.0, 1.11.0 and 2.0.0 for each. Publish A10 on q at severity 90 on day 0, then A2 on p at severity 100 on day 1. Both affect [1.9.0, 1.11.0). Export after a one-slot day 7 plan selects d10/p at 1.11.0. Advance through days 8 and 9 with plans and no scans.
+
+1. Separately replace the saved choice with an empty list, a still-affected 1.10.0, and the unchanged 1.9.0 control. Recompute the envelope as in #3. Require 422 `validation_failed` each time. Confirm day 9, risk 5,700 and the original 201 plan response on retry remain unchanged.
+2. Validate the whole ordered selection against the state at each historical request before replacing live state. Include a positive import of the original day 7 snapshot, verifying risk 1,140 and exact retries. Exercise deadline changes after restore. Retain fast restoration and run the daily-flag regression again.
+3. Developer adds the checks and hands over the tested revision and evidence. Reviewer independently reruns the suite, both regression cases, offline image and harness with a fresh output directory such as `s1-03`. Keep earlier evidence intact.
 
 ## Risks and decisions
 
