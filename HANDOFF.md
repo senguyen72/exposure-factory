@@ -1,6 +1,160 @@
 # Exposure Stage 1 handoff
 
-## Round 2 · Criterion 2 correction
+## Round 3 · Criterion 18 correction
+
+Developer tested **816348153a3ea687f1d00085532f46102e64adea** against `PLAN.md` revision `0f76a9acd7e2d9ac7b47b65b9a4112afad07a1df`. Reviewer owns the independent recheck using a fresh harness directory such as `s1-03`.
+
+| Changed file | Correction |
+| --- | --- |
+| `stage-1/server.py` | Import compares the entire ordered choice list with the policy result immediately before each historical plan. Local restarts reuse the committed decisions. |
+| `stage-1/domain.py` | Update the affected ranking when an advisory is flagged instead of discarding every deployment's ranking. Rebuild expired rankings when a deadline passes. |
+| `stage-1/test_service.py` | Recompute the checksum after altering historical choices. Verify unchanged live export, summary and plan retries after rejection, plus restart and a valid restore across both deadlines. |
+| `stage-1/volume.py` | Change the top-ranked package every day using a new exploitation flag and verify 180 full plans of 1,000 choices each. |
+| `stage-1/RUN.md` | Explain import verification, local recovery and updated checks. |
+
+### Reproduction on 7816ad659c1c1e44f22b2bf7344f5ff6665fe630
+
+```powershell
+wsl -d Ubuntu -- bash -lc "cd /mnt/c/dark-factory/band-work/result/stage-1 && python3 -B -m unittest -v test_service.Service.test_reject_changed_plan_history"
+```
+
+Exit 1. Output excerpts with repeated traces omitted.
+
+```text
+test_reject_changed_plan_history (test_service.Service.test_reject_changed_plan_history) ...
+  test_reject_changed_plan_history (test_service.Service.test_reject_changed_plan_history) (choices=[]) ... FAIL
+  test_reject_changed_plan_history (test_service.Service.test_reject_changed_plan_history) (choices=[{'package': 'p', 'version': '1.10.0', 'deployment_id': 'd10'}]) ... FAIL
+  test_reject_changed_plan_history (test_service.Service.test_reject_changed_plan_history) (choices=[{'package': 'p', 'version': '2.0.0', 'deployment_id': 'd10'}]) ... FAIL
+  test_reject_changed_plan_history (test_service.Service.test_reject_changed_plan_history) (choices=[{'package': 'p', 'version': '1.11.0', 'deployment_id': 'd2'}]) ... FAIL
+  test_reject_changed_plan_history (test_service.Service.test_reject_changed_plan_history) (choices=[{'package': 'q', 'version': '1.11.0', 'deployment_id': 'd10'}]) ... FAIL
+  test_reject_changed_plan_history (test_service.Service.test_reject_changed_plan_history) (choices=[{'deployment_id': 'd10', 'package': 'p', 'version': '1.11.0'}]) ... FAIL
+  test_reject_changed_plan_history (test_service.Service.test_reject_changed_plan_history) (choices=[{'deployment_id': 'd2', 'package': 'p', 'version': '1.11.0'}, {'deployment_id': 'd10', 'package': 'p', 'version': '1.11.0'}]) ... FAIL
+AssertionError: 204 != 422 : ('/_test/import', None)
+Ran 1 test in 0.327s
+
+FAILED (failures=7)
+```
+
+### Results on the corrected revision
+
+The HTTP test checks 422 `validation_failed` for all seven changed plans and the existing 1.9.0 control. Rejection preserved day 9 risk 5,700 and both original replies. The original export returned 204 and restored day 7 risk 1,140. Plans on days 8 and 9 then repeated the expected ordering.
+
+Commands ran serially from the result repository. `git diff --exit-code 816348153a3ea687f1d00085532f46102e64adea -- stage-1` exited 0 with no output.
+
+```powershell
+wsl -d Ubuntu -- bash -lc "cd /mnt/c/dark-factory/band-work/result/stage-1 && sh test.sh"
+```
+
+Exit 0
+
+```text
+test_abrupt_restart (test_service.Service.test_abrupt_restart) ... ok
+test_daily_flags_import (test_service.Service.test_daily_flags_import) ... ok
+test_exposure_lifecycle_and_summary (test_service.Service.test_exposure_lifecycle_and_summary) ... ok
+test_fifty_concurrent_writers (test_service.Service.test_fifty_concurrent_writers) ... ok
+test_greedy_plan (test_service.Service.test_greedy_plan) ... ok
+test_path_refusal_survives_later_publication (test_service.Service.test_path_refusal_survives_later_publication) ... ok
+test_plan_refreshes_at_deadlines_and_writes (test_service.Service.test_plan_refreshes_at_deadlines_and_writes) ... ok
+test_reject_changed_plan_history (test_service.Service.test_reject_changed_plan_history) ... ok
+test_reset_and_precedence (test_service.Service.test_reset_and_precedence) ... ok
+test_restart_reuses_verified_decisions (test_service.Service.test_restart_reuses_verified_decisions) ... ok
+test_rotation_refusals_and_transfer (test_service.Service.test_rotation_refusals_and_transfer) ... ok
+test_scope_deadlines_and_paging (test_service.Service.test_scope_deadlines_and_paging) ... ok
+test_types_bounds_and_keys (test_service.Service.test_types_bounds_and_keys) ... ok
+
+----------------------------------------------------------------------
+Ran 13 tests in 6.028s
+
+OK
+Daily flags, 180,000 open exposures, HTTP import 0.204s
+```
+
+```powershell
+wsl -d Ubuntu -- bash -lc "cd /mnt/c/dark-factory/band-work/result/stage-1 && python3 -B volume.py"
+```
+
+Exit 0
+
+```text
+1s budget, slowest /plans 0.257s
+10s budget, slowest /_test/import 2.415s
+```
+
+The volume timings include persistence and exclude HTTP. The separate daily-flag test used HTTP. Combined maximum fleet volume with 50 simultaneous clients remains unmeasured.
+
+```powershell
+wsl -d Ubuntu -- bash -lc "cd /mnt/c/dark-factory/starfield-buildathon-2026 && ~/df-venv/bin/python -m harness run --track exposure --repo /mnt/c/dark-factory/band-work/result --stage 1 --out /mnt/c/dark-factory/band-work/checks/s1-dev-04"
+```
+
+Exit 0
+
+```text
+building /mnt/c/dark-factory/band-work/result/stage-1 ...
+  stage 1: pass  (log: /mnt/c/dark-factory/band-work/checks/s1-dev-04/stage-1.log)
+  stage 2: fail  (log: /mnt/c/dark-factory/band-work/checks/s1-dev-04/stage-2.log)
+highest contiguous stage: 1
+claimed stage: 1 on the shipped checks
+report: /mnt/c/dark-factory/band-work/checks/s1-dev-04/report.json
+NOTE: this run only includes a portion of the full tests that are applied before judging; this is meant to provide directional feedback, and ultimately you may not pass the stage with the full set of tests.
+```
+
+Stage 1 log ended with `8 passed, 1 warning in 1.42s`. The harness automatically probes the next stage.
+
+```powershell
+wsl -d Ubuntu -- bash -lc "cd /mnt/c/dark-factory/band-work/result/stage-1 && docker build --no-cache -q -t exposure-dev:stage1 ."
+if ($LASTEXITCODE -ne 0) {exit $LASTEXITCODE}
+$cid = wsl -d Ubuntu -- docker run --rm -d --network none --cpus=2 --memory=3g -e PORT=18729 exposure-dev:stage1
+if ($LASTEXITCODE -ne 0) {exit $LASTEXITCODE}
+try {
+    wsl -d Ubuntu -- docker exec $cid python -c "import urllib.request as u; r=u.urlopen('http://127.0.0.1:18729/health'); print(r.status,r.read()); assert r.status==200"
+    $code = $LASTEXITCODE
+} finally {
+    wsl -d Ubuntu -- docker stop -t 1 $cid
+}
+exit $code
+```
+
+Exit 0
+
+```text
+sha256:50ee261f3840bcc6cf5056749aa371c9f863f58293de2f08876fa1d930ca75fe
+200 b'{"status":"ok"}'
+487c47c791eb7b51f4cb2fb62bcaf981e5f35871dc2f8fe0420a70d974480e83
+```
+
+```powershell
+wsl -d Ubuntu -- docker run --rm --network none --cpus=2 --memory=3g --mount type=bind,source=/mnt/c/dark-factory/band-work/result/stage-1/test_service.py,target=/app/test_service.py,readonly exposure-dev:stage1 python -B -m unittest -v test_service
+```
+
+Exit 0
+
+```text
+test_abrupt_restart (test_service.Service.test_abrupt_restart) ... ok
+test_daily_flags_import (test_service.Service.test_daily_flags_import) ... ok
+test_exposure_lifecycle_and_summary (test_service.Service.test_exposure_lifecycle_and_summary) ... ok
+test_fifty_concurrent_writers (test_service.Service.test_fifty_concurrent_writers) ... ok
+test_greedy_plan (test_service.Service.test_greedy_plan) ... ok
+test_path_refusal_survives_later_publication (test_service.Service.test_path_refusal_survives_later_publication) ... ok
+test_plan_refreshes_at_deadlines_and_writes (test_service.Service.test_plan_refreshes_at_deadlines_and_writes) ... ok
+test_reject_changed_plan_history (test_service.Service.test_reject_changed_plan_history) ... ok
+test_reset_and_precedence (test_service.Service.test_reset_and_precedence) ... ok
+test_restart_reuses_verified_decisions (test_service.Service.test_restart_reuses_verified_decisions) ... ok
+test_rotation_refusals_and_transfer (test_service.Service.test_rotation_refusals_and_transfer) ... ok
+test_scope_deadlines_and_paging (test_service.Service.test_scope_deadlines_and_paging) ... ok
+test_types_bounds_and_keys (test_service.Service.test_types_bounds_and_keys) ... ok
+
+----------------------------------------------------------------------
+Ran 13 tests in 21.345s
+
+OK
+Daily flags, 180,000 open exposures, HTTP import 0.264s
+```
+
+The constrained image used its own service code with the tests mounted read-only. The original daily-flag case returned 204 in 0.264s and preserved the summary and all 180 replies. Independent verification is outstanding.
+
+---
+
+## Round 2 · Criterion 2 correction (superseded)
 
 Tested service commit **7816ad659c1c1e44f22b2bf7344f5ff6665fe630** against `PLAN.md` revision `523c180f9e1b7d0fde311a613c8b8d101a7adb08`. Reviewer has the independent recheck. Preserve the first review and use a fresh harness directory such as `s1-02`.
 
