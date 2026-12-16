@@ -34,15 +34,22 @@ def replay(events):
     fleet = Fleet(seed)
     for raw in events[1:]:
         event = parse(raw)
-        require(type(event) is list and len(event) == 4)
-        caller, key, path, obj = event
+        require(type(event) is list and len(event) in (4, 5))
+        caller, key, path, obj = event[:4]
         require(type(caller) is str and caller in fleet.active)
         require(type(key) is str and 1 <= len(key) <= 200 and (caller, key) not in fleet.replies)
         require(type(path) is str and path.startswith("/"))
         action, target = fleet.route(caller, "POST", path)
         validate(action, obj, restoring=True)
         require(encode(event) == raw)
-        fleet.apply(caller, key, path, action, target, obj, sha256(raw).digest())
+        upgrades = None
+        request = raw
+        if len(event) == 5:
+            require(action == "plans")
+            upgrades = event[4]
+            fleet.validate_decision(obj, upgrades)
+            request = encode(event[:4])
+        fleet.apply(caller, key, path, action, target, obj, sha256(request).digest(), upgrades)
     return fleet
 
 
@@ -122,7 +129,8 @@ class Store:
                 if missing:
                     raise Failure(404, "not_found")
                 raise
-            event = encode([caller, key, path, obj])
+            request = [caller, key, path, obj]
+            event = encode(request)
             fingerprint = sha256(event).digest()
             old = fleet.replies.get((caller, key))
             if old:
@@ -131,10 +139,16 @@ class Store:
                 if (path, fingerprint) != old[:2]:
                     raise Failure(409, "idempotency_key_reuse")
                 return old[2]
+            # Persist the decision atomically with the request. An empty list
+            # is a real plan. Refusals still carry only their original request.
+            upgrades = None
+            if action == "plans" and obj["day"] >= fleet.day and obj["day"] not in fleet.plans:
+                upgrades = fleet.plan(obj["day"], obj["slots"])
+                event = encode([*request, upgrades])
             with self.db:
                 self.db.execute("INSERT INTO events(data) VALUES (?)", (event,))
             self.events.append(event)
-            return fleet.apply(caller, key, path, action, target, obj, fingerprint)
+            return fleet.apply(caller, key, path, action, target, obj, fingerprint, upgrades)
 
 
 class Handler(BaseHTTPRequestHandler):

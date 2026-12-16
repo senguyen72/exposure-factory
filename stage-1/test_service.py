@@ -8,8 +8,13 @@ import subprocess
 import sys
 import tempfile
 import threading
+from time import perf_counter
 import unittest
+from unittest.mock import patch
 from uuid import uuid4
+
+from domain import Fleet, encode
+from server import parse, restore, snapshot
 
 INVALID = 422, "validation_failed"
 MISSING = 404, "not_found"
@@ -70,7 +75,8 @@ class Service(unittest.TestCase):
             headers["Authorization"] = "Bearer " + self.tokens[role]
         if key is not None:
             headers["Idempotency-Key"] = key
-        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
+        conn = http.client.HTTPConnection("127.0.0.1", self.port,
+                                          timeout=60 if path == "/_test/import" else 10)
         try:
             conn.request(method, path, body, headers)
             response = conn.getresponse()
@@ -274,6 +280,7 @@ class Service(unittest.TestCase):
         self.assertEqual(self.plan(1, 1)[0]["version"], "3.0.0")
         self.release("2.0.0", day=2)
         self.publish("B", day=2, severity=100, spans=[(None, "3.0.0")])
+        self.post("/_test/import", self.get("/_test/export", None), None, 204)
         self.assertEqual(self.plan(7, 1)[0]["version"], "3.0.0")
         self.assertEqual(self.plan(8, 1)[0]["version"], "2.0.0")
         self.post("/advisories/B/exploited", {"day": 9}, "feed")
@@ -344,3 +351,65 @@ class Service(unittest.TestCase):
             status = 201 if "plan" in replies[i] else (409, "already_planned")
             self.assertEqual(self.post("/plans", dict(day=5, slots=1), status=status,
                                        key="shared" if i == 24 else str(i)), replies[i])
+
+    def test_recover_decisions_without_running_planner(self):
+        self.release("1.0.0", "3.0.0")
+        self.publish()
+        self.scan(0, pkg("1.0.0"))
+        first = self.plan(0, 1, "first")
+        self.assertEqual(first, [dict(pkg("3.0.0"), deployment_id="d1")])
+        self.post("/plans", dict(day=0, slots=1), status=(409, "already_planned"), key="refused")
+        self.release("2.0.0", day=1)
+        self.assertEqual(self.plan(1, 1, "empty"), [])
+        latest = self.plan(7, 1, "latest")
+        self.assertEqual(latest, [dict(pkg("2.0.0"), deployment_id="d1")])
+        doc = self.get("/_test/export", None)
+        with patch.object(Fleet, "plan", side_effect=AssertionError("recomputed a historical plan")):
+            fleet, events = restore(doc)
+        for key, day, choices in [("first", 0, first), ("empty", 1, []), ("latest", 7, latest)]:
+            self.assertEqual(fleet.replies["ops", key][2],
+                             (201, encode(dict(plan=dict(day=day, slots=1, upgrades=choices)))))
+        # Reject a semantically invalid decision even with a fresh checksum.
+        event = parse(events[-1])
+        event[4][0]["version"] = "1.0.0"
+        self.post("/_test/import", parse(snapshot(events[:-1] + [encode(event)])), None, INVALID)
+        self.assertEqual(self.get("/_test/export", None), doc)
+        # Legacy events contained only the request.
+        old = parse(snapshot(events[:-1] + [encode(event[:4])]))
+        self.post("/_test/import", old, None, 204)
+        self.assertEqual(self.plan(7, 1, "latest"), latest)
+        self.post("/_test/import", doc, None, 204)
+        self.stop()
+        self.start()
+        self.assertEqual(self.plan(0, 1, "first"), first)
+        self.assertEqual(self.plan(7, 1, "latest"), latest)
+        self.post("/plans", dict(day=0, slots=1), status=(409, "already_planned"), key="refused")
+        self.post("/plans", dict(day=7, slots=0), status=REUSE, key="latest")
+        self.assertEqual(self.plan(14, 1), latest)
+
+    def test_daily_flags_import(self):
+        seed = dict(self.reset, teams=self.reset["teams"][:1], deployments=[
+            dict(deployment_id=f"d{i}", team_id="a", criticality=3, windows=list(range(7)))
+            for i in range(300)])
+        self.post("/_test/reset", seed, None, 204)
+        self.release("1.0.0")
+        for i in range(600):
+            body = dict(advisory(f"a{i}", spans=[(None, None)]), likelihood=100)
+            self.post("/advisories", body, "feed", 201)
+        for dep in seed["deployments"]:
+            self.scan(0, pkg("1.0.0"), dep=dep["deployment_id"])
+        for day in range(180):
+            self.post(f"/advisories/a{day}/exploited", dict(day=day), "feed")
+            self.assertEqual(self.plan(day, 1, f"plan-{day}"), [])
+        expected = dict(day=179, open_exposures=180000, overdue=180000,
+                        exploited_open=54000, risk=(126000 + 54000 * 10) * 3 * 90 * 5)
+        self.assertEqual(self.get("/summary"), expected)
+        document = self.get("/_test/export", None)
+        start = perf_counter()
+        self.post("/_test/import", document, None, 204)
+        elapsed = perf_counter() - start
+        print(f"Daily flags, 180,000 open exposures, HTTP import {elapsed:.3f}s")
+        self.assertEqual(self.get("/summary"), expected)
+        for day in range(180):
+            self.assertEqual(self.plan(day, 1, f"plan-{day}"), [])
+        self.assertLess(elapsed, 10)

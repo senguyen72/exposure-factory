@@ -237,14 +237,14 @@ class Fleet:
             return target not in self.advisories
         return not self.visible(caller, target)
 
-    def apply(self, caller, key, path, action, target, obj, fingerprint):
+    def apply(self, caller, key, path, action, target, obj, fingerprint, upgrades=None):
         # One log record determines both a state transition and its original reply.
         try:
             if self.missing(caller, action, target):
                 raise Failure(404, "not_found")
             if obj["day"] < self.day:
                 raise Failure(409, "stale_time")
-            status, result = self.change(action, target, obj)
+            status, result = self.change(action, target, obj, upgrades)
             self.day = obj["day"]
             self.summary = None
         except Failure as error:
@@ -253,7 +253,7 @@ class Fleet:
         self.replies[caller, key] = (path, fingerprint, reply)
         return reply
 
-    def change(self, action, target, obj):
+    def change(self, action, target, obj, upgrades):
         day = obj["day"]
         if action == "releases":
             versions = self.releases.setdefault(obj["package"], [])
@@ -312,7 +312,9 @@ class Fleet:
         if action == "plans":
             if day in self.plans:
                 raise Failure(409, "already_planned")
-            upgrades = self.plan(day, obj["slots"])
+            # Only legacy events lack the recorded decision on a successful plan.
+            if upgrades is None:
+                upgrades = self.plan(day, obj["slots"])
             self.plans.add(day)
             return 201, {"plan": dict(obj, upgrades=upgrades)}
         raise AssertionError(action)
@@ -446,6 +448,24 @@ class Fleet:
         self.rankings[dep] = until, pairs
         return pairs
 
+    def validate_decision(self, obj, upgrades):
+        """Check recorded choices against the fleet at the time of the plan."""
+        day = obj["day"]
+        require(day >= self.day and day not in self.plans)
+        require(type(upgrades) is list and len(upgrades) <= obj["slots"])
+        seen = set()
+        for row in upgrades:
+            fields(row, "deployment_id package version")
+            dep, name = row["deployment_id"], row["package"]
+            ident(dep)
+            package(row)
+            v = version(row["version"])
+            require((dep, name) not in seen)
+            seen.add((dep, name))
+            require(dep in self.deployments and day % 7 in self.deployments[dep]["windows"])
+            current = self.running.get(dep, {}).get(name)
+            require(current is not None and v > current and v in self.releases[name])
+
     def plan(self, day, slots):
         if not slots:
             return []
@@ -453,6 +473,9 @@ class Fleet:
         for dep in self.opened:
             record = self.deployments[dep]
             if day % 7 not in record["windows"]:
+                continue
+            # No exposure can be closed when all installed versions are the latest.
+            if not any(self.releases[name][-1] > v for name, v in self.running[dep].items()):
                 continue
             # The best actionable advisory per installed package is the only
             # one for this pair that could survive the global greedy ordering.
