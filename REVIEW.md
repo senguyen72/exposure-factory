@@ -1,5 +1,184 @@
 # Exposure Stage 1 independent review
 
+**Round 2 · BLOCKED on criterion 18 · High risk**
+
+Tested service `7816ad659c1c1e44f22b2bf7344f5ff6665fe630` with handoff `ee755eb2fc6f30ed77da1096640ce167273c060c` and plan `523c180f9e1b7d0fde311a613c8b8d101a7adb08`. The previous criterion 2 timeout is resolved for new exports. A new defect in stored plan validation permits an invalid import to replace live state.
+
+I reviewed the changes in `stage-1/domain.py`, `server.py`, `test_service.py`, `RUN.md` and the subsequent handoff-only change. The service tree matched the tested hash before and after the serial checks. The tracked credential pattern scan returned no matches. I preserved the round 1 evidence below and used a new harness directory.
+
+## [Critical] Criterion 18 · An invalid plan replaces the current state
+
+**Expected.** A document that the service could not produce must return 422 validation_failed and preserve live state and previous responses. A plan with spare slots and several actionable upgrades cannot legitimately contain zero upgrades.
+
+**Observed.** Two independently altered exports both returned 204. In both cases the live summary rolled back from day 9 and risk 5700 to day 7 and risk 1140. The original request key replayed the altered result. Restoring the unmodified document recovered the original response. A control with the installed version returned 422 and left state intact.
+
+| Final saved decision, refreshed checksum | HTTP import | Day after import | Day 7 retry |
+| --- | --- | --- | --- |
+| Original d10/p 1.11.0 | 204 | 7 | 201 d10/p 1.11.0 |
+| Empty list | **204** | **7** | **201 empty list** |
+| d10/p 1.10.0, still in the affected range | **204** | **7** | **201 d10/p 1.10.0** |
+| d10/p 1.9.0, control | 422 | 9 | 201 d10/p 1.11.0 |
+
+**Reproduction.** Each variant ran separately over HTTP on the clean image with port 18632 mapped to loopback, 2 vCPU and 3 GiB. All three serial curl runs exited 0 at the transport layer.
+
+1. Reset one team with d10 and d2, both criticality 3 and all seven windows. On day 0 release versions 1.9.0, 1.10.0, 1.11.0 and 2.0.0 for p and q. Scan both deployments at 1.9.0 for both packages.
+2. Publish A10 for q, severity 90 on day 0 and A2 for p, severity 100 on day 1, both likelihood 5 and range [1.9.0, 1.11.0). Request one slot on day 7 with key day7. Export the resulting state.
+3. Import the unmodified export. Make one-slot plans on days 8 and 9. The selections must be q then p as the two deadlines pass. Retry day7 and observe the original p upgrade.
+4. As in `test_recover_decisions_without_running_planner`, use the submitted restore, parse, encode and snapshot helpers in memory. Replace the final event's fifth element with an empty list, or change the only row's version as above. Rebuild the document with its correct checksum. POST to `/_test/import`, read summary and retry day7. The checksum distinguishes this case from accidental corruption of the compressed payload.
+
+Actual output for the missing upgrade
+
+```text
+reset 204 0.022047
+{"plan":{"day":7,"slots":1,"upgrades":[{"deployment_id":"d10","package":"p","version":"1.11.0"}]}}
+import 204
+{"plan":{"day":8,"slots":1,"upgrades":[{"deployment_id":"d10","package":"q","version":"1.11.0"}]}}
+{"plan":{"day":9,"slots":1,"upgrades":[{"deployment_id":"d10","package":"p","version":"1.11.0"}]}}
+{"plan":{"day":7,"slots":1,"upgrades":[{"deployment_id":"d10","package":"p","version":"1.11.0"}]}}
+Before invalid import
+{"day":9,"exploited_open":0,"open_exposures":4,"overdue":4,"risk":5700}
+changed plan import 204
+After invalid import
+{"day":7,"exploited_open":0,"open_exposures":4,"overdue":0,"risk":1140}
+{"plan":{"day":7,"slots":1,"upgrades":[]}} retry 201
+original import 204
+{"plan":{"day":7,"slots":1,"upgrades":[{"deployment_id":"d10","package":"p","version":"1.11.0"}]}} retry 201
+```
+
+**Cause and fix.** `domain.py:455–467` checks `len(upgrades) <= obj["slots"]` then iterates `for row in upgrades`. An empty list skips every row check. Even a nonempty row only needs a released, newer version on an eligible pair. `server.py:47–52` passes the list to `fleet.apply`, and `domain.py:315–319` trusts any list other than None. Validate that recorded choices match the historical planning rules, including fill and the selected versions, before committing the replacement. Preserve fast replay and test that both invalid inputs return 422 without changing the summary or stored responses.
+
+## Round 2 sweep
+
+- **1–2.** Clean offline startup returned 200 in 1.674 s. Both 12-test suites passed. The original 180,000-exposure daily flag case took 0.173 s under WSL and 0.220 s in the constrained offline image, below 10 s. The regression checks the summary and all 180 plan retries. Its client allows 60 s for measurement and explicitly asserts under 10 s. The separate full-volume import took 1.362 s. Concurrency and maximum volume were tested separately. Old request-only plan events can still require reranking.
+- **3–14, 16.** The round 1 validation, role, time, exposure, paging and risk assertions passed again. No change to those rules. The mapped HTTP recheck also observed the expected four open exposures, four overdue and risk 5700 on day 9.
+- **15, 17, 19.** Fresh plans, refusal caching, nonempty and empty retries, duplicate races, restart and valid transfer passed. The day 7, 8 and 9 choices were d10/p, d10/q and d10/p at 1.11.0 after valid import. The day 7 retry was unchanged. `server.py:132–151` computes the fingerprint before appending decisions and commits one event before replying. The no-newer-release shortcut at `domain.py:477–479` skips only deployments without any newer installed-package candidate.
+- **18.** Invalid import remains the only blocking criterion. The submitted test rejects the installed-version control and malformed envelopes. The additional missing-upgrade and newer-but-affected cases above failed.
+
+## Round 2 serial evidence
+
+```powershell
+wsl -d Ubuntu -- bash -lc "cd /mnt/c/dark-factory/band-work/result/stage-1 && sh test.sh"
+```
+
+Exit 0
+
+```text
+test_abrupt_restart (test_service.Service.test_abrupt_restart) ... ok
+test_daily_flags_import (test_service.Service.test_daily_flags_import) ... ok
+test_exposure_lifecycle_and_summary (test_service.Service.test_exposure_lifecycle_and_summary) ... ok
+test_fifty_concurrent_writers (test_service.Service.test_fifty_concurrent_writers) ... ok
+test_greedy_plan (test_service.Service.test_greedy_plan) ... ok
+test_path_refusal_survives_later_publication (test_service.Service.test_path_refusal_survives_later_publication) ... ok
+test_plan_refreshes_at_deadlines_and_writes (test_service.Service.test_plan_refreshes_at_deadlines_and_writes) ... ok
+test_recover_decisions_without_running_planner (test_service.Service.test_recover_decisions_without_running_planner) ... ok
+test_reset_and_precedence (test_service.Service.test_reset_and_precedence) ... ok
+test_rotation_refusals_and_transfer (test_service.Service.test_rotation_refusals_and_transfer) ... ok
+test_scope_deadlines_and_paging (test_service.Service.test_scope_deadlines_and_paging) ... ok
+test_types_bounds_and_keys (test_service.Service.test_types_bounds_and_keys) ... ok
+
+----------------------------------------------------------------------
+Ran 12 tests in 4.357s
+
+OK
+Daily flags, 180,000 open exposures, HTTP import 0.173s
+```
+
+```powershell
+wsl -d Ubuntu -- bash -lc "cd /mnt/c/dark-factory/band-work/result/stage-1 && python3 -B volume.py"
+```
+
+Exit 0
+
+```text
+1s budget, slowest /plans 0.111s
+10s budget, slowest /_test/import 1.362s
+```
+
+```powershell
+wsl -d Ubuntu -- bash -lc "cd /mnt/c/dark-factory/starfield-buildathon-2026 && ~/df-venv/bin/python -m harness run --track exposure --repo /mnt/c/dark-factory/band-work/result --stage 1 --out /mnt/c/dark-factory/band-work/checks/s1-02"
+```
+
+Exit 0
+
+```text
+building /mnt/c/dark-factory/band-work/result/stage-1 ...
+  stage 1: pass  (log: /mnt/c/dark-factory/band-work/checks/s1-02/stage-1.log)
+  stage 2: fail  (log: /mnt/c/dark-factory/band-work/checks/s1-02/stage-2.log)
+highest contiguous stage: 1
+claimed stage: 1 on the shipped checks
+report: /mnt/c/dark-factory/band-work/checks/s1-02/report.json
+NOTE: this run only includes a portion of the full tests that are applied before judging; this is meant to provide directional feedback, and ultimately you may not pass the stage with the full set of tests.
+```
+
+```powershell
+wsl -d Ubuntu -- bash -lc "cd /mnt/c/dark-factory/band-work/result/stage-1 && docker build --network=none --no-cache -q -t exposure-review:7816ad6 ."
+```
+
+Exit 0
+
+```text
+sha256:1371ac2203982bf209433f2bb15bff3b2afc07d548725b3d97274f46c18d1e22
+```
+
+```powershell
+$timer = [Diagnostics.Stopwatch]::StartNew()
+$cid = wsl -d Ubuntu -- docker run --rm -d --network none --cpus=2 --memory=3g -e PORT=18632 exposure-review:7816ad6
+if ($LASTEXITCODE -ne 0) {exit $LASTEXITCODE}
+try {
+ wsl -d Ubuntu -- docker exec $cid python -c "import urllib.request as u; r=u.urlopen('http://127.0.0.1:18632/health'); print(r.status,r.read())"
+ $rc = $LASTEXITCODE
+ Write-Output $timer.Elapsed.TotalSeconds
+} finally {wsl -d Ubuntu -- docker stop -t 1 $cid}
+exit $rc
+```
+
+Exit 0
+
+```text
+200 b'{"status":"ok"}'
+1.6742499
+c556b810b372fd0192f0bb6c1d76148938bea91daa89b53c2c1c0f5456917391
+```
+
+```powershell
+wsl -d Ubuntu -- docker run --rm --network none --cpus=2 --memory=3g --mount type=bind,source=/mnt/c/dark-factory/band-work/result/stage-1/test_service.py,target=/app/test_service.py,readonly exposure-review:7816ad6 python -B -m unittest -v test_service
+```
+
+Exit 0
+
+```text
+test_abrupt_restart (test_service.Service.test_abrupt_restart) ... ok
+test_daily_flags_import (test_service.Service.test_daily_flags_import) ... ok
+test_exposure_lifecycle_and_summary (test_service.Service.test_exposure_lifecycle_and_summary) ... ok
+test_fifty_concurrent_writers (test_service.Service.test_fifty_concurrent_writers) ... ok
+test_greedy_plan (test_service.Service.test_greedy_plan) ... ok
+test_path_refusal_survives_later_publication (test_service.Service.test_path_refusal_survives_later_publication) ... ok
+test_plan_refreshes_at_deadlines_and_writes (test_service.Service.test_plan_refreshes_at_deadlines_and_writes) ... ok
+test_recover_decisions_without_running_planner (test_service.Service.test_recover_decisions_without_running_planner) ... ok
+test_reset_and_precedence (test_service.Service.test_reset_and_precedence) ... ok
+test_rotation_refusals_and_transfer (test_service.Service.test_rotation_refusals_and_transfer) ... ok
+test_scope_deadlines_and_paging (test_service.Service.test_scope_deadlines_and_paging) ... ok
+test_types_bounds_and_keys (test_service.Service.test_types_bounds_and_keys) ... ok
+
+----------------------------------------------------------------------
+Ran 12 tests in 18.665s
+
+OK
+Daily flags, 180,000 open exposures, HTTP import 0.220s
+```
+
+The Stage 1 harness log ended with `8 passed, 1 warning in 1.31s`. The harness automatically reported the next stage. I opened no later specification.
+
+Mapped HTTP probes used the following command, exit 0. The readiness response was HTTP 200 with `{"status":"ok"}`. I stopped and removed this container after testing.
+
+```powershell
+wsl -d Ubuntu -- docker run --name exposure-review-7816ad6 -d -p 127.0.0.1:18632:18632 --cpus=2 --memory=3g -e PORT=18632 exposure-review:7816ad6
+```
+
+---
+
+## Round 1 · Superseded review
+
 **Round 1 · BLOCKED on criterion 2 · High risk**
 
 The shipped Stage 1 checks passed. A valid export took **25.870335 s** to import against the **10 s** limit. The restored state was correct when the request eventually finished.
