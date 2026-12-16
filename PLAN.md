@@ -4,7 +4,7 @@
 
 Operations needs a daily upgrade list that fits maintenance windows and available slots. Teams need a reliable view of their own deployments and open exposures. Only the HTTP API in `challenges/exposure/spec/stage-1.md` is in scope. Use original work, without code, API documentation or schemas from existing products.
 
-**Status** · Planned. Approval requires Reviewer evidence on the exact Developer revision. No later stage is authorized.
+**Status** · Round 1 BLOCKED on criterion 2. Reviewer reproduced a 25.870335 s import on `3b01e4e0cb26bcb17e2db1816942069308cce848` despite the successful `s1-01` harness run. Developer owns the correction and serial checks, then Reviewer independently rechecks the new revision. No later stage is authorized.
 
 ## Work in order
 
@@ -39,6 +39,8 @@ Operations needs a daily upgrade list that fits maintenance windows and availabl
 
 ## Checks and evidence
 
+For criterion 1, §4 specifies HTTP 200 when ready. Developer reported on #2 that the harness also reads the JSON body. Assert `{"status":"ok"}` on `GET /health`. For criterion 2, repeat the 180,000-exposure import that initially exceeded 10 seconds. After restoration, check ranking across the first overdue day to exercise cache invalidation.
+
 Run one command at a time on the shared machine. Developer supplies a serial test entry point and documents the clean build and start command in `stage-1/RUN.md`. Reviewer repeats the suite on the committed revision and exercises the clean image with outbound access disabled. Use synthetic test data only.
 
 ```powershell
@@ -47,6 +49,12 @@ wsl -d Ubuntu -- bash -lc "cd /mnt/c/dark-factory/starfield-buildathon-2026 && ~
 ```
 
 The suite must exit 0. The independent harness run must exit 0 and report **claimed stage: 1**. Reserve `s1-01` for Reviewer. Developer uses a separate output directory such as `s1-dev-01` for the same harness invocation. Report any untested limits explicitly. A sample result alone cannot establish coverage.
+
+### Round 1 import regression · criteria 2, 17 and 18
+
+Use the Reviewer's case from #3 under 2 vCPU and 3 GiB. Set up one team and 300 criticality-3 deployments with every window open. Release only `p` version `1.0.0`. Publish 600 advisories `a0` through `a599` for `p`, each with severity 90, likelihood 100 and one unbounded range. Scan all deployments with that version on day 0. For each day d from 0 through 179, flag advisory a[d] as exploited and request one slot, using unique keys. Export and reimport the unchanged document.
+
+Require HTTP 204 in at most 10 s, identical summaries and exact historical plan replies on retry. Include a separate nonempty historical plan retry so a missing upgrade cannot pass as an empty list. Bound restoration work even when rankings change daily. Keep invalid import atomic. Developer adds the regression and records its command and timings in `HANDOFF.md`. Reviewer repeats the regression, suite and harness on the corrected revision. Preserve `s1-01` and use a fresh output directory such as `s1-02` on rerun.
 
 ## Risks and decisions
 
