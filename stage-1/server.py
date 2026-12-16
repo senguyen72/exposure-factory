@@ -87,7 +87,7 @@ class Store:
         parts = urlsplit(url)
         path = unquote(parts.path)
         if method == "GET" and path == "/health":
-            return 200, b"{}"
+            return 200, b'{"status":"ok"}'
         if method == "GET" and path == "/_test/export":
             with self.lock:
                 events = self.events.copy()

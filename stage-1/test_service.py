@@ -41,7 +41,7 @@ class Service(unittest.TestCase):
         )
         self.addCleanup(self.stop)
         self.port = int(self.proc.stdout.readline())
-        self.call("GET", "/health", expected=200)
+        self.assertEqual(self.call("GET", "/health", expected=200), {"status": "ok"})
 
     def stop(self):
         self.proc.kill()
