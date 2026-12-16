@@ -14,7 +14,7 @@ from unittest.mock import patch
 from uuid import uuid4
 
 from domain import Fleet, encode
-from server import parse, restore, snapshot
+from server import parse, replay, restore, snapshot
 
 INVALID = 422, "validation_failed"
 MISSING = 404, "not_found"
@@ -352,7 +352,7 @@ class Service(unittest.TestCase):
             self.assertEqual(self.post("/plans", dict(day=5, slots=1), status=status,
                                        key="shared" if i == 24 else str(i)), replies[i])
 
-    def test_recover_decisions_without_running_planner(self):
+    def test_restart_reuses_verified_decisions(self):
         self.release("1.0.0", "3.0.0")
         self.publish()
         self.scan(0, pkg("1.0.0"))
@@ -364,8 +364,9 @@ class Service(unittest.TestCase):
         latest = self.plan(7, 1, "latest")
         self.assertEqual(latest, [dict(pkg("2.0.0"), deployment_id="d1")])
         doc = self.get("/_test/export", None)
-        with patch.object(Fleet, "plan", side_effect=AssertionError("recomputed a historical plan")):
-            fleet, events = restore(doc)
+        _, events = restore(doc)
+        with patch.object(Fleet, "plan", side_effect=AssertionError("recomputed a committed plan")):
+            fleet = replay(events, verify_plans=False)
         for key, day, choices in [("first", 0, first), ("empty", 1, []), ("latest", 7, latest)]:
             self.assertEqual(fleet.replies["ops", key][2],
                              (201, encode(dict(plan=dict(day=day, slots=1, upgrades=choices)))))
@@ -386,6 +387,62 @@ class Service(unittest.TestCase):
         self.post("/plans", dict(day=0, slots=1), status=(409, "already_planned"), key="refused")
         self.post("/plans", dict(day=7, slots=0), status=REUSE, key="latest")
         self.assertEqual(self.plan(14, 1), latest)
+
+    def test_reject_changed_plan_history(self):
+        seed = dict(self.reset, deployments=[
+            dict(deployment_id=d, team_id="a", criticality=3, windows=list(range(7)))
+            for d in ("d10", "d2")])
+        self.post("/_test/reset", seed, None, 204)
+        for name in ("p", "q"):
+            self.release("1.9.0", "1.10.0", "1.11.0", "2.0.0", name=name)
+        for dep in ("d10", "d2"):
+            self.scan(0, pkg("1.9.0"), pkg("1.9.0", "q"), dep=dep)
+        span = [("1.9.0", "1.11.0")]
+        self.publish("A10", name="q", severity=90, spans=span)
+        self.publish("A2", day=1, severity=100, spans=span)
+        choice = dict(pkg("1.11.0"), deployment_id="d10")
+        self.assertEqual(self.plan(7, 1, "seven"), [choice])
+        original = self.get("/_test/export", None)
+        _, events = restore(original)
+        self.assertEqual(self.plan(8, 1, "eight"), [dict(choice, package="q")])
+        both = self.plan(9, 2, "nine")
+        self.assertEqual(both, [choice, dict(choice, deployment_id="d2")])
+        state = self.get("/_test/export", None)
+        summary = self.get("/summary")
+        self.assertEqual((summary["day"], summary["risk"]), (9, 5700))
+        _, current = restore(state)
+        # Recompute the envelope checksum as a producer would. The policy
+        # must still reject missing, vulnerable, nonminimal or misranked rows.
+        cases = [
+            (events, [dict(choice, version="1.9.0")]),
+            (events, []),
+            (events, [dict(choice, version="1.10.0")]),
+            (events, [dict(choice, version="2.0.0")]),
+            (events, [dict(choice, deployment_id="d2")]),
+            (events, [dict(choice, package="q")]),
+            (current, both[:1]),
+            (current, both[::-1]),
+        ]
+        for history, replacements in cases:
+            with self.subTest(choices=replacements):
+                event = parse(history[-1])
+                event[4] = replacements
+                altered = parse(snapshot(history[:-1] + [encode(event)]))
+                self.post("/_test/import", altered, None, INVALID)
+                self.assertEqual(self.get("/summary"), summary)
+                self.assertEqual(self.plan(7, 1, "seven"), [choice])
+                self.assertEqual(self.plan(9, 2, "nine"), both)
+                self.assertEqual(self.get("/_test/export", None), state)
+        self.stop()
+        self.start()
+        self.assertEqual(self.get("/summary"), summary)
+        self.assertEqual(self.plan(7, 1, "seven"), [choice])
+        self.post("/_test/import", original, None, 204)
+        self.assertEqual(self.get("/summary")["risk"], 1140)
+        self.assertEqual(self.plan(7, 1, "seven"), [choice])
+        self.assertEqual(self.plan(8, 1, "eight"), [dict(choice, package="q")])
+        self.assertEqual(self.plan(9, 2, "nine"), both)
+        self.assertEqual(self.get("/summary"), summary)
 
     def test_daily_flags_import(self):
         seed = dict(self.reset, teams=self.reset["teams"][:1], deployments=[

@@ -287,7 +287,12 @@ class Fleet:
             if advisory["exploited_day"] is not None:
                 raise Failure(409, "already_exploited")
             advisory["exploited_day"] = day
-            self.rankings.clear()
+            # Only this advisory can rise in rank. Expired entries will be
+            # rebuilt at the next plan, including all overdue transitions.
+            for dep, (until, best) in self.rankings.items():
+                if (until is None or day <= until) and target in self.opened[dep]:
+                    due = self.opened[dep][target] + deadline(advisory["severity"])
+                    self.consider(best, dep, target, day > due)
             return 200, {"advisory": advisory}
         if action == "scans":
             self.scan(target, obj)
@@ -422,49 +427,34 @@ class Fleet:
             cache[key] = versions[i] if i < len(versions) else None
         return cache[key]
 
+    def consider(self, best, dep, aid, overdue):
+        adv = self.advisories[aid]
+        name = adv["package"]
+        criticality = self.deployments[dep]["criticality"]
+        rank = (-self.weight(adv, criticality, overdue), dep, aid)
+        if name in best and best[name][:3] <= rank:
+            return
+        v = self.upgrade(name, aid, self.running[dep][name])
+        if v is not None:
+            best[name] = (*rank, name, v)
+
     def ranked_pairs(self, dep, day):
         # Request days never decrease. Between writes, the first deadline
         # crossing is the earliest a deployment's ranking can change.
         if dep in self.rankings:
-            until, pairs = self.rankings[dep]
+            until, best = self.rankings[dep]
             if until is None or day <= until:
-                return pairs
-        criticality = self.deployments[dep]["criticality"]
+                return best.values()
         best = {}
         until = None
         for aid, opened in self.opened[dep].items():
             adv = self.advisories[aid]
-            name = adv["package"]
             due = opened + deadline(adv["severity"])
             if due >= day and (until is None or due < until):
                 until = due
-            rank = (-self.weight(adv, criticality, day > due), dep, aid)
-            if name in best and best[name][:3] <= rank:
-                continue
-            v = self.upgrade(name, aid, self.running[dep][name])
-            if v is not None:
-                best[name] = (*rank, name, v)
-        pairs = list(best.values())
-        self.rankings[dep] = until, pairs
-        return pairs
-
-    def validate_decision(self, obj, upgrades):
-        """Check recorded choices against the fleet at the time of the plan."""
-        day = obj["day"]
-        require(day >= self.day and day not in self.plans)
-        require(type(upgrades) is list and len(upgrades) <= obj["slots"])
-        seen = set()
-        for row in upgrades:
-            fields(row, "deployment_id package version")
-            dep, name = row["deployment_id"], row["package"]
-            ident(dep)
-            package(row)
-            v = version(row["version"])
-            require((dep, name) not in seen)
-            seen.add((dep, name))
-            require(dep in self.deployments and day % 7 in self.deployments[dep]["windows"])
-            current = self.running.get(dep, {}).get(name)
-            require(current is not None and v > current and v in self.releases[name])
+            self.consider(best, dep, aid, day > due)
+        self.rankings[dep] = until, best
+        return best.values()
 
     def plan(self, day, slots):
         if not slots:

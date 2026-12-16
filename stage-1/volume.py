@@ -1,6 +1,7 @@
 """Serial upper-volume exercise through the service boundary, without HTTP transport."""
 from email.message import Message
 from itertools import count
+import json
 from time import perf_counter
 from tempfile import TemporaryDirectory
 
@@ -37,14 +38,20 @@ def check(store):
         for j in range(30):
             run("/releases", dict(pkg(f"{j}.0.0", str(i)), day=0), 201, "feed")
     for i in range(600):
-        run("/advisories", advisory(str(i), name=str(i % 30)), 201, "feed")
+        run("/advisories", advisory(f"A{599-i:03}", name=str(i % 30)), 201, "feed")
     for dep in seed["deployments"]:
         packages = [pkg("1.0.0", str(i)) for i in range(30)]
         run("/deployments/" + dep["deployment_id"] + "/scans", dict(day=0, packages=packages), 200, "scanner")
     for d in range(180):
-        run("/plans", dict(day=d, slots=1000), 201, "ops")
+        # The most recent flag wins the tie each day. Exercise recovery of
+        # full, changing plans as well as the empty-plan HTTP regression.
+        run(f"/advisories/A{599-d:03}/exploited", dict(day=d), 200, "feed")
+        response = run("/plans", dict(day=d, slots=1000), 201, "ops")
+        choices = json.loads(response)["plan"]["upgrades"]
+        assert len(choices) == 1000
+        assert choices[0] == dict(deployment_id="d0", package=str(d % 30), version="2.0.0")
     expected = encode(dict(day=179, open_exposures=180000, overdue=180000,
-                           exploited_open=0, risk=180000 * 5 * 90 * 5))
+                           exploited_open=54000, risk=(126000 + 54000 * 10) * 5 * 90 * 5))
     assert run("/summary", None, 200, "ops") == expected
     document = run("/_test/export", None, 200)
     run("/_test/import", document, 204)

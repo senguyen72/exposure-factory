@@ -25,7 +25,7 @@ def parse(raw):
         require(False)
 
 
-def replay(events):
+def replay(events, *, verify_plans):
     """Reconstruct mutable state and immutable reply bytes in original order."""
     if not events:
         return Fleet()
@@ -47,7 +47,11 @@ def replay(events):
         if len(event) == 5:
             require(action == "plans")
             upgrades = event[4]
-            fleet.validate_decision(obj, upgrades)
+            # Imported records are untrusted even with a valid checksum.
+            # Compare at this point in history, before applying later changes.
+            if verify_plans:
+                require(obj["day"] >= fleet.day and obj["day"] not in fleet.plans)
+                require(upgrades == fleet.plan(obj["day"], obj["slots"]))
             request = encode(event[:4])
         fleet.apply(caller, key, path, action, target, obj, sha256(request).digest(), upgrades)
     return fleet
@@ -68,7 +72,7 @@ def restore(doc):
         raw = inflater.decompress(data)
         require(inflater.eof and not inflater.unused_data)
         events = raw.split(b"\n") if raw else []
-        return replay(events), events
+        return replay(events, verify_plans=True), events
     except (Failure, ValueError, zlib.error, RecursionError):
         require(False)
 
@@ -81,7 +85,7 @@ class Store:
         self.db.execute("PRAGMA synchronous=FULL")
         self.db.execute("CREATE TABLE IF NOT EXISTS events (id INTEGER PRIMARY KEY, data BLOB)")
         self.events = [row[0] for row in self.db.execute("SELECT data FROM events ORDER BY id")]
-        self.fleet = replay(self.events)
+        self.fleet = replay(self.events, verify_plans=False)
 
     def replace(self, fleet, events):
         with self.db:
